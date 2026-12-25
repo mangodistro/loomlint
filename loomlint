@@ -1,0 +1,1299 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+# loomlint: draw a weaving draft in the terminal and check that it makes cloth.
+#
+# Warp threads are "ends" and run down the cloth; weft threads are "picks" and run
+# across it. A draft says which shaft each end hangs on, which shafts each treadle
+# lifts, and which treadle each pick uses. Together those decide, at every crossing,
+# whether the end or the pick is on top. Everything below is computed from that.
+
+require 'optparse'
+
+module Loomlint
+  VERSION = '1.0.0'
+  MAX_THREADS = 10_000
+
+  # Something wrong with the input. Shown as one line; exit status 2.
+  class Error < StandardError
+    attr_reader :line
+
+    def initialize(message, line = nil)
+      super(message)
+      @line = line
+    end
+  end
+
+  # Letter codes follow the ones used in tartan thread counts. The values are picked to
+  # keep their hue when a terminal rounds them to its 256 colors.
+  COLORS = {
+    'K' => [30, 30, 36],    'W' => [243, 240, 230], 'N' => [140, 140, 138],
+    'R' => [180, 38, 44],   'O' => [214, 108, 38],  'Y' => [228, 178, 44],
+    'G' => [30, 104, 44],   'B' => [34, 46, 138],   'A' => [96, 150, 208],
+    'P' => [104, 40, 130],  'T' => [126, 86, 42]
+  }.freeze
+
+  class Draft
+    attr_reader :title, :threading, :tieup, :treadling, :lift, :rising,
+                :warp, :weft, :palette, :notes
+
+    # threading: the shafts each end hangs on (nearly always one).
+    # tieup:     the shafts each treadle moves.
+    # treadling: the treadles pressed for each pick.
+    # lift:      the shafts moved for each pick; replaces tieup and treadling.
+    # All numbers count from 1. warp and weft are color orders and cycle to fit.
+    def initialize(threading:, tieup: nil, treadling: nil, lift: nil, rising: true,
+                   warp: ['K'], weft: ['W'], palette: COLORS, title: nil, notes: [])
+      @threading = threading
+      @tieup = tieup
+      @treadling = treadling
+      @lift = lift || treadling.map { |ts| ts.flat_map { |t| tieup[t - 1] }.uniq.sort }
+      @rising = rising
+      @warp = Array.new(ends) { |i| warp[i % warp.size] }
+      @weft = Array.new(picks) { |i| weft[i % weft.size] }
+      @palette = palette
+      @title = title unless title.to_s.empty?
+      @notes = notes
+      most = [shafts, tieup ? tieup.size : 0].max
+      raise Error, "#{most} shafts or treadles is over the limit of #{MAX_THREADS}" if most > MAX_THREADS
+    end
+
+    def with(changes)
+      same = { threading: threading, tieup: tieup, treadling: treadling, rising: rising,
+               lift: (lift unless tieup), warp: warp, weft: weft, palette: palette, title: title }
+      Draft.new(**same.merge(changes))
+    end
+
+    def ends
+      threading.size
+    end
+
+    def picks
+      lift.size
+    end
+
+    def shafts
+      @shafts ||= [threading, tieup || lift].flatten.max || 0
+    end
+
+    # One string per pick: character e is "1" where end e lies over that pick.
+    def rows
+      @rows ||= begin
+        sheds = Hash.new do |known, shafts|
+          moved = shafts.map { |s| [s, true] }.to_h
+          known[shafts] = threading.map { |ss| ss.any? { |s| moved[s] } == rising ? '1' : '0' }.join
+        end
+        lift.map { |shafts| sheds[shafts] }
+      end
+    end
+
+    # The same facts by column: character p is "1" where this end lies over pick p.
+    def cols
+      @cols ||= begin
+        alike = {}
+        threading.each_with_index.map { |shafts, e| alike[shafts] ||= rows.map { |row| row[e] }.join }
+      end
+    end
+  end
+
+  # Threads that can be lifted clear of all the others without cutting anything.
+  # Ends or picks alone interlock with nothing: they are loose threads, not cloth.
+  Layer = Struct.new(:ends, :picks) do
+    def woven?
+      ends.any? && picks.any?
+    end
+  end
+
+  # A thread passing over (or under) all of `across`, which are threads of the other
+  # kind. `alike` counts the threads that do exactly the same, this one included.
+  Skip = Struct.new(:kind, :thread, :across, :over, :alike) do
+    def length
+      across.size
+    end
+  end
+
+  # What one shuttle does where it turns: turns and misses at each edge, and which
+  # layers it joins there. Edge 0 is beside the first end, edge 1 beside the last.
+  Turns = Struct.new(:turned, :missed, :joins)
+
+  class Cloth
+    attr_reader :draft, :layers
+
+    def initialize(draft)
+      @draft = draft
+      @layers = find_layers
+    end
+
+    def woven
+      layers.select(&:woven?)
+    end
+
+    def one_piece?
+      layers.size == 1 && layers.first.woven?
+    end
+
+    # Measured inside each layer: a top-layer end passes over every pick of the layer
+    # below, and that is not a float.
+    def floats(layer)
+      @floats ||= {}.compare_by_identity
+      @floats[layer] ||= runs(:warp, layer.ends, draft.cols, layer.picks, '1') +
+                         runs(:weft, layer.picks, draft.rows, layer.ends, '0')
+    end
+
+    # One shuttle per weft color, as { color => its picks }.
+    def shuttles
+      (0...draft.picks).group_by { |p| draft.weft[p] }
+    end
+
+    # A shuttle leaves the cloth at one edge and comes back in there on its next
+    # pick. If the outermost end stayed up (or down) for both, the weft slides past
+    # it on the same side and never wraps it.
+    def turns(picks, start)
+      home = {}
+      layers.each_with_index { |layer, i| layer.picks.each { |p| home[p] = i } }
+      result = Turns.new([0, 0], [0, 0], Hash.new { |h, k| h[k] = [] })
+      picks.each_cons(2).with_index do |(a, b), i|
+        edge = (start + i + 1) % 2
+        from = layers[home[a]]
+        to = layers[home[b]]
+        next unless from.woven? && to.woven?
+
+        if from == to
+          outermost = edge.zero? ? from.ends.first : from.ends.last
+          result.turned[edge] += 1
+          result.missed[edge] += 1 if draft.rows[a][outermost] == draft.rows[b][outermost]
+        else
+          pair = [woven.index(from), woven.index(to)].sort
+          result.joins[pair] |= [edge]
+        end
+      end
+      result
+    end
+
+    # One square of the tie-up (or one lift) that would bind the layers into a single
+    # cloth. Letting the bottom layer over the top one anywhere is enough: the top
+    # already lies over everything else, so that one crossing closes the loop.
+    def binding_change
+      return if woven.size < 2
+
+      top, bottom = woven.values_at(0, -1)
+      candidates(bottom.ends, top.picks).each do |change, text|
+        return text if Cloth.new(draft.with(change)).woven.size == 1
+      end
+      nil
+    end
+
+    private
+
+    # Score every thread by how many others it lies over. Take any k ends and l picks: a
+    # crossing between two of them scores once, and a crossing with a thread outside
+    # scores only if the outside one is underneath. So together they score at most
+    # k*picks + l*ends - k*l, and they reach it exactly when nothing outside lies on top
+    # of any of them, which is when they lift off. (Clapham, 1980.)
+    #
+    # The highest scorers are the ones to try, and an end that lifts off along with l
+    # picks lies over all the other picks, so its score says when to take it. One walk
+    # down both lists finds every place the cloth comes apart, from the top down.
+    def find_layers
+      warp = ranked(draft.cols, '1')
+      weft = ranked(draft.rows, '0')
+      cuts = []
+      k = l = total = 0
+      loop do
+        cuts << [k, l] if total == k * draft.picks + l * draft.ends - k * l
+        if k < draft.ends && warp[k][0] == draft.picks - l
+          total += warp[k][0]
+          k += 1
+        elsif l < draft.picks
+          total += weft[l][0]
+          l += 1
+        else
+          break
+        end
+      end
+      parts = cuts.each_cons(2).map do |(k0, l0), (k1, l1)|
+        Layer.new(warp[k0...k1].map(&:last).sort, weft[l0...l1].map(&:last).sort)
+      end
+      # Loose threads come off one at a time; put the ones that behave alike together.
+      parts.chunk_while { |a, b| !a.woven? && !b.woven? && pattern(a) == pattern(b) }
+           .map { |same| Layer.new(same.flat_map(&:ends).sort, same.flat_map(&:picks).sort) }
+    end
+
+    # [score, thread], highest score first.
+    def ranked(patterns, over)
+      scores = Hash.new { |known, pattern| known[pattern] = pattern.count(over) }
+      patterns.each_with_index.map { |pattern, i| [scores[pattern], i] }.sort_by { |score, i| [-score, i] }
+    end
+
+    def pattern(loose)
+      loose.ends.any? ? [:warp, draft.cols[loose.ends.first]] : [:weft, draft.rows[loose.picks.first]]
+    end
+
+    def runs(kind, threads, patterns, across, over)
+      threads.group_by { |t| patterns[t] }.flat_map do |pattern, same|
+        start = 0
+        across.map { |i| pattern[i] }.join.scan(/0+|1+/).map do |run|
+          start += run.size
+          Skip.new(kind, same.first, across[start - run.size, run.size], run[0] == over, same.size)
+        end
+      end
+    end
+
+    # Changes that let one of these ends go over one of these picks.
+    def candidates(ends, picks)
+      sets = draft.tieup || draft.lift
+      firsts = ends.uniq { |e| draft.threading[e] }.product(picks.uniq { |p| draft.tieup ? draft.treadling[p] : p })
+      firsts.lazy.flat_map do |e, p|
+        draft.threading[e].product(draft.tieup ? draft.treadling[p] : [p + 1]).map do |shaft, n|
+          tied = sets[n - 1].include?(shaft)
+          changed = sets.dup
+          changed[n - 1] = tied ? sets[n - 1] - [shaft] : (sets[n - 1] + [shaft]).sort
+          how = if draft.tieup then "#{tied ? 'untie' : 'tie'} shaft #{shaft} #{tied ? 'from' : 'to'} treadle #{n}"
+                else "#{tied ? 'take shaft' : 'add shaft'} #{shaft} #{tied ? 'off' : 'to'} the lift for pick #{n}"
+                end
+          [draft.tieup ? { tieup: changed } : { lift: changed }, "let end #{e + 1} go over pick #{p + 1} (#{how})"]
+        end
+      end
+    end
+  end
+
+  # The text format: a keyword and its value on each line. See --help.
+  class TextDraft
+    KEYS = %w[title threading tieup treadling lift shed warp weft color cloth].freeze
+    PICTURE = { '#Xx1█' => '1', '.0·-' => '0' }.freeze
+
+    def self.parse(text)
+      new(text).draft
+    end
+
+    attr_reader :draft
+
+    def initialize(text)
+      @fields = {}
+      @lines = {}
+      @palette = COLORS.dup
+      read(text.lines.map(&:chomp))
+      @draft = build
+    end
+
+    # Write a draft in the same format.
+    def self.dump(draft)
+      out = []
+      out << "title #{draft.title.gsub(/#\s+/, '#')}" if draft.title # "# " would start a comment
+      out << 'shed sinking' unless draft.rising
+      out << "threading #{shorten(draft.threading)}"
+      if draft.tieup
+        out << "tieup #{draft.tieup.map { |ss| join(ss) }.join(' ')}"
+        out << "treadling #{shorten(draft.treadling)}"
+      else
+        out << "lift #{shorten(draft.lift)}"
+      end
+      names = color_names(draft)
+      names.each { |color, name| out << format('color %s #%02x%02x%02x', name, *draft.palette[color]) if COLORS[name] != draft.palette[color] }
+      out << "warp #{color_order(draft.warp, names)}"
+      out << "weft #{color_order(draft.weft, names)}"
+      out.map { |line| wrap(line) }.join("\n") + "\n"
+    end
+
+    class << self
+      private
+
+      def join(numbers)
+        numbers.empty? ? '0' : numbers.join('+')
+      end
+
+      # The shortest unit that repeats to give the whole list, with runs as 1-4.
+      def shorten(entries)
+        size = (1..entries.size).find { |n| (entries.size % n).zero? && entries.each_slice(n).uniq.size == 1 }
+        items = []
+        rest = entries.first(size)
+        until rest.empty?
+          step = [1, -1].find { |d| rest.size > 2 && rest.first(3).all? { |s| s.size == 1 } && rest[1][0] == rest[0][0] + d && rest[2][0] == rest[1][0] + d }
+          if step
+            length = rest.each_cons(2).take_while { |a, b| b.size == 1 && b[0] == a[0] + step }.size + 1
+            items << "#{rest[0][0]}-#{rest[length - 1][0]}"
+            rest = rest.drop(length)
+          else
+            items << join(rest.shift)
+          end
+        end
+        times = entries.size / size
+        return items.join(' ') if times == 1
+
+        items.size == 1 ? "#{items[0]} x#{times}" : "(#{items.join(' ')}) x#{times}"
+      end
+
+      def color_order(colors, names)
+        size = (1..colors.size).find { |n| colors.each_with_index.all? { |c, i| c == colors[i % n] } }
+        colors.first(size).chunk_while { |a, b| a == b }.map { |run| "#{names[run[0]]}#{run.size if run.size > 1}" }.join(' ')
+      end
+
+      # Names from a text draft are kept. A WIF numbers its colors, so those get a
+      # built-in name if one is exactly right, or else CA, CB, CC ... Two colors never
+      # share a name, even if they look alike: they may be two shuttles.
+      def color_names(draft)
+        spare = ('CA'..'ZZZ').each
+        (draft.warp + draft.weft).uniq.each_with_object({}) do |color, names|
+          name = color =~ /\A[A-Z]+\z/ ? color : COLORS.key(draft.palette[color])
+          names[color] = name && !names.value?(name) ? name : spare.next
+        end
+      end
+
+      def wrap(line)
+        return line if line.size <= 90 || line.start_with?('title')
+
+        indent = ' ' * (line.index(' ') + 1)
+        line.gsub(/(.{1,88})(?: |\z)/, "\\1\n#{indent}").rstrip
+      end
+    end
+
+    private
+
+    def read(lines)
+      key = nil
+      n = 0
+      while n < lines.size
+        line = lines[n]
+        n += 1
+        next if line =~ /\A\s*(#|\z)/
+
+        line = line.sub(/\s#(\s.*)?\z/, '') # "#" before a space is a comment, "#a03020" a color
+        if line =~ /\A\s/ && key
+          @fields[key] << ' ' << line.strip
+          next
+        end
+        word, value = line.strip.split(/\s*:\s*|\s+/, 2)
+        key = word.downcase.sub('colour', 'color').sub('tie-up', 'tieup')
+        raise Error.new("unknown keyword '#{word}' (known: #{KEYS.join(' ')})", n) unless KEYS.include?(key)
+
+        if key == 'color'
+          define_color(value.to_s, n)
+          key = nil
+          next
+        end
+        raise Error.new("'#{key}' is given twice (first on line #{@lines[key]})", n) if @fields[key]
+
+        @fields[key] = +value.to_s
+        @lines[key] = n
+        next unless key == 'cloth'
+
+        @picture = lines.drop(n).take_while { |l| l =~ /\S/ }.map(&:strip)
+        n += @picture.size
+      end
+    end
+
+    def define_color(value, line)
+      name, hex = value.split
+      unless name =~ /\A[A-Za-z]+\z/ && hex =~ /\A#(\h{3}|\h{6})\z/
+        raise Error.new("expected something like: color S #c8553d", line)
+      end
+      raise Error.new("a color can't be called '#{name}': x is for repeats", line) if name =~ /\Ax\z/i
+
+      digits = hex.delete('#')
+      digits = digits.gsub(/./) { |d| d * 2 } if digits.size == 3
+      @palette[name.upcase] = digits.scan(/../).map { |h| h.to_i(16) }
+    end
+
+    def build
+      common = { title: @fields['title'], palette: @palette, rising: rising?,
+                 warp: colors('warp', 'weft') || ['K'], weft: colors('weft', 'warp') || ['W'] }
+      return Draft.new(**from_picture.merge(common)) if @fields['cloth']
+
+      raise Error, "no 'threading' line, and no 'cloth' picture to work one out from" unless @fields['threading']
+
+      threading = numbers('threading')
+      if @fields['lift']
+        extra = %w[tieup treadling].find { |k| @fields[k] }
+        raise Error.new("'lift' already says what each pick lifts, so '#{extra}' can't be used with it", @lines[extra]) if extra
+
+        return Draft.new(threading: threading, lift: numbers('lift'), **common)
+      end
+      raise Error, "no 'treadling' line (or 'lift')" unless @fields['treadling']
+
+      treadling = @fields['treadling'] =~ /\Aas (threading|threaded|writ)\z/i ? threading : numbers('treadling')
+      most = treadling.flatten.max || 0
+      tieup = @fields['tieup'] ? numbers('tieup') : (1..most).map { |t| [t] }
+      raise Error.new("treadle #{most} is used, but the tie-up only has #{tieup.size}", @lines['treadling']) if most > tieup.size
+
+      Draft.new(threading: threading, tieup: tieup, treadling: treadling, **common)
+    end
+
+    def rising?
+      case @fields['shed']
+      when nil, /\Arising\z/i then true
+      when /\Asinking\z/i then false
+      else raise Error.new("shed is either 'rising' or 'sinking'", @lines['shed'])
+      end
+    end
+
+    # Ends that look the same can share a shaft, and picks that look the same a
+    # treadle, so the different columns and rows of the picture are the draft.
+    def from_picture
+      line = @lines['cloth']
+      extra = %w[threading tieup treadling lift].find { |k| @fields[k] }
+      raise Error.new("'cloth' is a picture of the finished cloth, so '#{extra}' can't be used with it", @lines[extra]) if extra
+      raise Error.new("no picture on the lines after 'cloth'", line) if @picture.empty?
+
+      across, down = 1, 1
+      unless @fields['cloth'].empty?
+        across, down = @fields['cloth'].match(/\A(\d+)\s*[x×]\s*(\d+)\z/)&.captures&.map(&:to_i)
+        raise Error.new("expected 'cloth' or something like 'cloth 4x6' (repeats across and down)", line) unless across && across * down > 0
+      end
+      grid = @picture.each_with_index.map do |row, i|
+        cells = PICTURE.reduce(row) { |text, (marks, bit)| text.tr(marks, bit) }
+        odd = cells[/[^01]/]
+        raise Error.new("'#{odd}' in the picture: use # where the warp is on top, . where the weft is, and end it with a blank line", line + 1 + i) if odd
+        raise Error.new("this row is #{row.size} wide, the first is #{@picture[0].size}", line + 1 + i) if row.size != @picture[0].size
+
+        cells
+      end
+      columns = grid.map(&:chars).transpose.map(&:join)
+      check_size(columns.size * across, line)
+      check_size(grid.size * down, line)
+      shafts = columns.uniq
+      sheds = grid.uniq
+      shaft = shafts.each_with_index.map { |column, i| [column, i + 1] }.to_h
+      treadle = sheds.each_with_index.map { |row, i| [row, i + 1] }.to_h
+      found_at = shafts.map { |column| columns.index(column) }
+      { threading: columns.map { |column| [shaft[column]] } * across,
+        treadling: grid.map { |row| [treadle[row]] } * down,
+        tieup: sheds.map { |row| (1..shafts.size).select { |s| row[found_at[s - 1]] == '1' } } }
+    end
+
+    def numbers(key)
+      line = @lines[key]
+      result = sequence(key) do |item|
+        case item
+        when /\A([1-9]\d*)-([1-9]\d*)\z/
+          a = $1.to_i
+          b = $2.to_i
+          check_size([a, b].max, line)
+          (a <= b ? a.upto(b) : a.downto(b)).map { |n| [n] }
+        when /\A\d+(\+\d+)*\z/
+          list = item.split('+').map(&:to_i).uniq.sort - [0]
+          check_size(list.max || 0, line)
+          [list]
+        else
+          raise Error.new("can't read '#{item}' in #{key}: expected 3, 1+3 or 1-4", line)
+        end
+      end
+      raise Error.new("'#{key}' is empty", line) if result.empty?
+
+      result
+    end
+
+    def colors(key, other)
+      return unless @fields[key]
+      if @fields[key] =~ /\Aas #{other}\z/i
+        raise Error.new("'#{key} as #{other}' needs a '#{other}' line to copy", @lines[key]) if !@fields[other] || @fields[other] =~ /\Aas /i
+        return colors(other, key)
+      end
+
+      result = sequence(key) do |item|
+        name, count = item.match(/\A([A-Za-z]+)(\d*)\z/)&.captures
+        raise Error.new("can't read '#{item}' in #{key}: expected a color and a count, like K4", @lines[key]) unless name
+        unless @palette[name.upcase]
+          raise Error.new("no color called '#{name}' (known: #{@palette.keys.join(' ')}; to add it: color #{name} #8a9bb0)", @lines[key])
+        end
+
+        count = count.empty? ? 1 : count.to_i
+        check_size(count, @lines[key])
+        [name.upcase] * count
+      end
+      raise Error.new("'#{key}' is empty", @lines[key]) if result.empty?
+
+      result
+    end
+
+    # Items, groups in parentheses, and x8 to repeat. "1 2 3 4 x8" could mean the 4 or
+    # all of it, so x8 is only taken after a group or when just one item precedes it.
+    def sequence(key, &item)
+      line = @lines[key]
+      text = @fields[key].tr('–−', '--').gsub(/(?<=[\d)])\s*[x×]\s*(?=\d)/, ' x')
+      tokens = text.scan(/[()]|[^\s,()]+/)
+      result = group(tokens, key, 0, &item)
+      check_size(result.size, line)
+      result
+    end
+
+    def group(tokens, key, depth, &item)
+      line = @lines[key]
+      out = []
+      last = nil
+      since = 0
+      while (token = tokens.shift)
+        case token
+        when '('
+          last = group(tokens, key, depth + 1, &item)
+          out.concat(last)
+          since += 1
+          explicit = true
+        when ')'
+          raise Error.new("')' without a '(' in #{key}", line) if depth.zero?
+
+          return out
+        when /\Ax(\d+)\z/
+          times = $1.to_i
+          raise Error.new("nothing for '#{token}' to repeat in #{key}", line) if since.zero? || times.zero?
+          unless explicit || since == 1
+            raise Error.new("'#{token}' in #{key} could repeat one item or all of them: put what repeats in parentheses", line)
+          end
+
+          check_size(last.size * times, line)
+          out.concat(last * (times - 1))
+          since = 0
+        else
+          last = yield(token)
+          out.concat(last)
+          since += 1
+          explicit = false
+        end
+        check_size(out.size, line)
+      end
+      raise Error.new("'(' without a ')' in #{key}", line) if depth.positive?
+
+      out
+    end
+
+    def check_size(count, line)
+      raise Error.new("#{count} is over the limit of #{MAX_THREADS}", line) if count > MAX_THREADS
+    end
+  end
+
+  # WIF 1.1, the INI-style format weaving programs exchange.
+  class Wif
+    def self.parse(text)
+      new(text).draft
+    end
+
+    attr_reader :draft
+
+    def initialize(text)
+      @notes = []
+      @sections = read(text)
+      @draft = build
+    end
+
+    def self.dump(draft, date: Time.now.strftime('%B %-d, %Y'))
+      colors = (draft.warp + draft.weft).uniq
+      rows = lambda do |lists|
+        lists.each_with_index.map { |list, i| "#{i + 1}=#{list.empty? ? 0 : Array(list).join(',')}" }
+      end
+      body = []
+      body << ['TEXT', ["Title=#{draft.title}"]] if draft.title
+      body << ['WEAVING', ["Shafts=#{draft.shafts}", "Treadles=#{draft.tieup ? draft.tieup.size : draft.shafts}",
+                           "Rising Shed=#{draft.rising ? 1 : 0}"]]
+      body << ['WARP', ["Threads=#{draft.ends}", 'Color=1']]
+      body << ['WEFT', ["Threads=#{draft.picks}", "Color=#{colors.index(draft.weft[0]) + 1}"]]
+      body << ['COLOR PALETTE', ["Entries=#{colors.size}", 'Range=0,255']]
+      body << ['COLOR TABLE', rows.call(colors.map { |c| draft.palette[c] })]
+      body << ['THREADING', rows.call(draft.threading)]
+      if draft.tieup
+        body << ['TIEUP', rows.call(draft.tieup)]
+        body << ['TREADLING', rows.call(draft.treadling)]
+      end
+      body << ['LIFTPLAN', rows.call(draft.lift)]
+      body << ['WARP COLORS', rows.call(draft.warp.map { |c| [colors.index(c) + 1] })]
+      body << ['WEFT COLORS', rows.call(draft.weft.map { |c| [colors.index(c) + 1] })]
+      head = [['WIF', ['Version=1.1', 'Source Program=loomlint', "Source Version=#{VERSION}", "Date=#{date}"]],
+              ['CONTENTS', body.map { |name, _| "#{name}=1" }]]
+      (head + body).map { |name, lines| "[#{name}]\n#{lines.join("\n")}\n" }.join("\n")
+    end
+
+    private
+
+    # { section => { key => [value, line number] } }, names folded to upper case.
+    def read(text)
+      sections = {}
+      current = nil
+      text.each_line.with_index(1) do |line, n|
+        line = line.strip
+        next if line.empty? || line.start_with?(';')
+
+        if line =~ /\A\[(.*?)\]/
+          name = $1.strip.upcase
+          current = name.start_with?('PRIVATE') ? nil : (sections[name] ||= {})
+        elsif current
+          key, value = line.split('=', 2)
+          value ? current[key.strip.upcase] = [value.strip, n] : @notes << "line #{n} is not key=value and was skipped"
+        end
+      end
+      sections
+    end
+
+    def build
+      threading = @sections['THREADING']
+      raise Error, 'this WIF has no [THREADING] section' if threading.nil? || threading.empty?
+
+      ends = count('WARP', threading)
+      shafts = by_number('THREADING', ends)
+      common = { threading: shafts, rising: truth('WEAVING', 'RISING SHED', true), notes: @notes,
+                 title: @sections.dig('TEXT', 'TITLE', 0) }
+      if filled?('TIEUP') && filled?('TREADLING')
+        picks = count('WEFT', @sections['TREADLING'])
+        treadling = by_number('TREADLING', picks)
+        treadles = [integers('WEAVING', 'TREADLES')&.first, treadling.flatten.max,
+                    @sections['TIEUP'].keys.map(&:to_i).max].compact.max
+        structure = { tieup: by_number('TIEUP', treadles), treadling: treadling }
+      elsif filled?('LIFTPLAN')
+        picks = count('WEFT', @sections['LIFTPLAN'])
+        structure = { lift: by_number('LIFTPLAN', picks) }
+      else
+        raise Error, 'this WIF does not say what each pick lifts: it needs [TIEUP] and [TREADLING], or [LIFTPLAN]'
+      end
+      Draft.new(**common, **structure, **colors(ends, picks))
+    end
+
+    def filled?(section)
+      !(@sections[section] || {}).empty?
+    end
+
+    def count(section, rows)
+      number = integers(section, 'THREADS')&.first || rows.keys.map(&:to_i).max
+      raise Error, "[#{section}] has no threads" unless number.positive?
+
+      number
+    end
+
+    # Rows may be missing (that thread is unused) or come in any order.
+    def by_number(section, size)
+      raise Error, "[#{section}] would need #{size} rows; the limit is #{MAX_THREADS}" if size > MAX_THREADS
+
+      extra = @sections[section].keys.count { |k| k.to_i > size }
+      @notes << "[#{section}] has #{extra} more #{extra == 1 ? 'row' : 'rows'} than the #{size} it should; ignored" if extra.positive?
+      (1..size).map { |i| ((integers(section, i.to_s) || []) - [0]).uniq.sort }
+    end
+
+    def integers(section, key)
+      value, line = (@sections[section] || {})[key]
+      return if value.nil?
+
+      value.sub(/;.*/, '').split(',').map(&:strip).reject(&:empty?).map do |v|
+        number = Integer(v, 10, exception: false)
+        raise Error.new("expected a whole number, found '#{v}'", line) if number.nil? || number.negative? || number > 1_000_000
+
+        number
+      end
+    end
+
+    def truth(section, key, default)
+      value, = (@sections[section] || {})[key]
+      return default if value.nil?
+
+      %w[true on yes 1].include?(value.sub(/;.*/, '').strip.downcase)
+    end
+
+    def colors(ends, picks)
+      return {} unless filled?('COLOR TABLE')
+
+      low, high = integers('COLOR PALETTE', 'RANGE')
+      low, high = 0, 255 unless low && high && high > low
+      palette = {}
+      @sections['COLOR TABLE'].each_key do |key|
+        rgb = integers('COLOR TABLE', key)
+        palette[key.to_i] = rgb.first(3).map { |v| ((v - low) * 255.0 / (high - low)).round.clamp(0, 255) } if rgb.size >= 3
+      end
+      used = { warp: ['WARP', ends, [30, 30, 36]], weft: ['WEFT', picks, [243, 240, 230]] }.map do |field, (section, size, fallback)|
+        usual = integers(section, 'COLOR')&.first
+        rows = (1..size).map do |i|
+          index = integers("#{section} COLORS", i.to_s)&.first || usual
+          next index if palette[index]
+
+          palette["uncolored #{field}"] = fallback
+          "uncolored #{field}"
+        end
+        [field, rows.map(&:to_s)]
+      end
+      { palette: palette.map { |k, v| [k.to_s, v] }.to_h }.merge(used.to_h)
+    end
+  end
+
+  # Which part of the cloth to look at, and from which side.
+  View = Struct.new(:draft, :ends, :picks, :back) do
+    # The color showing at column x of row y. Where both threads are the same color the
+    # weft is drawn a shade off, or the structure would disappear.
+    def color(x, y)
+      e = ends[x]
+      p = picks[y]
+      over = warp_on_top?(x, y)
+      warp = draft.palette[draft.warp[e]]
+      weft = draft.palette[draft.weft[p]]
+      return over ? warp : weft unless warp == weft
+
+      over ? warp : warp.map { |c| (warp.sum > 382 ? c * 0.84 : c + (255 - c) * 0.22).round }
+    end
+
+    def warp_on_top?(x, y)
+      (draft.rows[picks[y]][ends[x]] == '1') ^ back
+    end
+
+    def striped?
+      ends.map { |e| draft.warp[e] }.uniq.size > 1 || picks.map { |p| draft.weft[p] }.uniq.size > 1
+    end
+  end
+
+  # Threading on top, tie-up in the corner, treadling down the side, cloth in the
+  # middle. Half blocks fit two rows into a line, which makes the squares square.
+  class Drawing
+    INK = :ink
+    CUBE = [0, 95, 135, 175, 215, 255].freeze
+
+    def initialize(view, color: nil, width: nil)
+      @view = view
+      @draft = view.draft
+      @color = color
+      @side = @draft.tieup ? @draft.tieup.size : @draft.shafts
+      room = width ? width - @side - (view.striped? ? 4 : 2) : view.ends.size
+      @across = [[room, 8].max, view.ends.size].min
+    end
+
+    def cropped
+      @across if @across < @view.ends.size
+    end
+
+    def lines
+      head + (bar ? [bar] : ['']) + body
+    end
+
+    private
+
+    def head
+      even = @draft.shafts + @draft.shafts % 2
+      halves(even.downto(1).lazy.map do |s|
+        ends = @view.ends.first(@across).map { |e| INK if @draft.threading[e].include?(s) }
+        ends + gutter + (1..@side).map { |t| INK if @draft.tieup ? @draft.tieup[t - 1].include?(s) : t == s }
+      end)
+    end
+
+    # The color of each end, above its column. Only worth a line if they differ.
+    def bar
+      return unless @view.striped?
+
+      halves([@view.ends.first(@across).map { |e| @draft.palette[@draft.warp[e]] }, []]).first
+    end
+
+    def body
+      halves(@view.picks.each_with_index.lazy.map do |p, y|
+        cloth = (0...@across).map { |x| flat? ? (INK if @view.warp_on_top?(x, y)) : @view.color(x, y) }
+        stripe = @view.striped? ? [nil, @draft.palette[@draft.weft[p]], nil, nil] : [nil, nil]
+        moved = @draft.tieup ? @draft.treadling[p] : @draft.lift[p]
+        cloth + stripe + (1..@side).map { |t| INK if moved.include?(t) }
+      end)
+    end
+
+    def gutter
+      [nil] * (@view.striped? ? 4 : 2)
+    end
+
+    def halves(rows)
+      rows.each_slice(2).map { |upper, lower| line(upper, lower || []) }.to_a
+    end
+
+    def line(upper, lower)
+      cells = (0...[upper.size, lower.size].max).map { |x| [upper[x], lower[x]] }
+      @color ? painted(cells) : cells.map { |a, b| ' ▀▄█'[(dark?(a) ? 1 : 0) + (dark?(b) ? 2 : 0)] }.join.rstrip
+    end
+
+    # Without color there is only ink or no ink, so the darker colors get the ink. If
+    # they are all alike that would hide everything: show where the warp is on top.
+    def dark?(cell)
+      !cell.nil? && (cell == INK || luminance(cell) < shades.sum / 2.0)
+    end
+
+    def flat?
+      !@color && shades[1] - shades[0] < 24
+    end
+
+    def shades
+      @shades ||= begin
+        used = @view.ends.map { |e| @draft.warp[e] } | @view.picks.map { |p| @draft.weft[p] }
+        used.map { |c| luminance(@draft.palette[c]) }.minmax
+      end
+    end
+
+    def luminance(rgb)
+      rgb[0] * 0.2126 + rgb[1] * 0.7152 + rgb[2] * 0.0722
+    end
+
+    def painted(cells)
+      cells.pop while cells.any? && cells.last == [nil, nil]
+      state = nil
+      line = cells.map do |upper, lower|
+        glyph, fore, back = if upper == lower then upper ? ['█', upper, nil] : [' ', nil, nil]
+                            elsif lower.nil? then ['▀', upper, nil]
+                            elsif upper.nil? then ['▄', lower, nil]
+                            else ['▀', upper, lower]
+                            end
+        change = state == [fore, back] ? '' : "\e[0#{paint(fore, 38)}#{paint(back, 48)}m"
+        state = [fore, back]
+        change + glyph
+      end
+      line.join + (state && state != [nil, nil] ? "\e[0m" : '')
+    end
+
+    def paint(cell, base)
+      return '' if cell.nil? || cell == INK
+      return ";#{base};2;#{cell.join(';')}" if @color == :full
+
+      @nearest ||= Hash.new { |known, rgb| known[rgb] = nearest(rgb) }
+      ";#{base};5;#{@nearest[cell]}"
+    end
+
+    # The closest of the 256 terminal colors: a 6x6x6 cube with uneven steps, and a
+    # ramp of 24 grays.
+    def nearest(rgb)
+      steps = rgb.map { |v| (0..5).min_by { |i| (CUBE[i] - v).abs } }
+      gray = ((rgb.sum / 3.0 - 8) / 10).round.clamp(0, 23)
+      off = ->(other) { rgb.zip(other).map { |a, b| (a - b)**2 }.sum }
+      return 232 + gray if off.call([8 + 10 * gray] * 3) < off.call(steps.map { |i| CUBE[i] })
+
+      16 + 36 * steps[0] + 6 * steps[1] + steps[2]
+    end
+  end
+
+  # The same picture with threads instead of squares: all the warp, then all the
+  # weft, then the warp again wherever it comes up. One rounded bar per float.
+  class Svg
+    CELL = 12
+    PAD = 14
+
+    def self.dump(view)
+      new(view).to_s
+    end
+
+    def initialize(view)
+      @view = view
+      @draft = view.draft
+      @side = @draft.tieup ? @draft.tieup.size : @draft.shafts
+      @left = PAD
+      @top = PAD * 2 + @draft.shafts * CELL
+      @right = @left + view.ends.size * CELL + PAD
+    end
+
+    def to_s
+      width = @right + @side * CELL + PAD
+      height = @top + @view.picks.size * CELL + PAD
+      parts = [%(<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 #{width} #{height}" width="#{width}" height="#{height}">)]
+      parts << "<title>#{escape(@draft.title)}</title>" if @draft.title
+      parts << %(<rect width="#{width}" height="#{height}" fill="#faf8f3"/>)
+      parts.concat(marks).concat(threads) << '</svg>'
+      parts.join("\n") + "\n"
+    end
+
+    private
+
+    def marks
+      size = @view.ends.size
+      squares = @view.ends.each_with_index.flat_map { |e, x| @draft.threading[e].map { |s| [@left, x, PAD, @draft.shafts - s] } }
+      (1..@side).each do |t|
+        (@draft.tieup ? @draft.tieup[t - 1] : [t]).each { |s| squares << [@right, t - 1, PAD, @draft.shafts - s] }
+      end
+      @view.picks.each_with_index do |p, y|
+        (@draft.tieup ? @draft.treadling[p] : @draft.lift[p]).each { |t| squares << [@right, t - 1, @top, y] }
+      end
+      grid = [[@left, PAD, size, @draft.shafts], [@right, PAD, @side, @draft.shafts], [@right, @top, @side, @view.picks.size]]
+      lines = grid.map do |x, y, across, down|
+        path = (0..across).map { |i| "M#{x + i * CELL} #{y}v#{down * CELL}" } + (0..down).map { |i| "M#{x} #{y + i * CELL}h#{across * CELL}" }
+        %(<path d="#{path.join}" stroke="#d9d4c7" stroke-width="1" fill="none"/>)
+      end
+      dots = squares.map { |x, i, y, j| "M#{x + i * CELL + 2} #{y + j * CELL + 2}h#{CELL - 4}v#{CELL - 4}h-#{CELL - 4}z" }
+      lines << %(<path d="#{dots.join}" fill="#33312c"/>)
+    end
+
+    def threads
+      across = @view.ends.size
+      down = @view.picks.size
+      warp = (0...across).map { |x| bar(x, 0, 1, down, @draft.warp[@view.ends[x]]) }
+      weft = (0...down).map { |y| bar(0, y, across, 1, @draft.weft[@view.picks[y]]) }
+      risen = (0...across).flat_map do |x|
+        (0...down).chunk_while { |a, b| @view.warp_on_top?(x, a) == @view.warp_on_top?(x, b) }
+                  .select { |run| @view.warp_on_top?(x, run.first) }
+                  .map { |run| bar(x, run.first, 1, run.size, @draft.warp[@view.ends[x]]) }
+      end
+      [%(<g stroke="#000" stroke-opacity=".28" stroke-width=".8">), *warp, *weft, *risen, '</g>']
+    end
+
+    def bar(x, y, across, down, color)
+      format('<rect x="%g" y="%g" width="%g" height="%g" rx="3.5" fill="#%02x%02x%02x"/>',
+             @left + x * CELL + (down == 1 && across > 1 ? 0 : 0.8), @top + y * CELL + (across == 1 && down > 1 ? 0 : 0.8),
+             across * CELL - (down == 1 && across > 1 ? 0 : 1.6), down * CELL - (across == 1 && down > 1 ? 0 : 1.6),
+             *@draft.palette[color])
+    end
+
+    def escape(text)
+      text.gsub('&', '&amp;').gsub('<', '&lt;').gsub('>', '&gt;')
+    end
+  end
+
+  # The written half of the output, and whether the draft passed.
+  class Report
+    LABEL = 9
+
+    def initialize(cloth, expect: 1, max_float: nil)
+      @cloth = cloth
+      @draft = cloth.draft
+      @expect = expect
+      @max_float = max_float
+    end
+
+    def ok?
+      @cloth.woven.size == @expect && @cloth.layers.all?(&:woven?) && too_long.empty?
+    end
+
+    def to_s
+      parts = [['cloth', cloth_lines], ['floats', float_lines], ['heddles', [heddles]],
+               ['edges', edge_lines], ['notes', note_lines]]
+      parts.reject { |_, lines| lines.empty? }.flat_map do |label, lines|
+        lines.each_with_index.map { |line, i| (i.zero? ? label : '').ljust(LABEL) + line }
+      end.join("\n")
+    end
+
+    def size
+      picks = plural(@draft.picks, 'pick')
+      picks += @draft.tieup ? " on #{plural(@draft.treadling.flatten.uniq.size, 'treadle')}" : ' from a lift plan'
+      "#{plural(@draft.ends, 'end')} on #{plural(@draft.threading.flatten.uniq.size, 'shaft')}, #{picks}"
+    end
+
+    private
+
+    def woven
+      @cloth.woven
+    end
+
+    def cloth_lines
+      lines = case woven.size
+              when 0 then ['nothing is woven: no threads lock together']
+              when 1 then [@cloth.one_piece? ? 'holds together' : 'one piece, plus loose threads']
+              else ["#{woven.size} separate layers"] + woven.each_with_index.map { |l, i| "  #{layer_name(i).ljust(7)} #{describe(l)}" } + join_lines
+              end
+      lines[0] += ", but #{plural(@expect, 'layer')} expected" if @expect > 1 && woven.size != @expect
+      lines + loose_lines
+    end
+
+    def layer_name(index)
+      return 'top' if index.zero?
+
+      index == woven.size - 1 ? 'bottom' : "layer #{index + 1}"
+    end
+
+    def describe(layer)
+      [describe_ends(layer.ends), describe_picks(layer.picks)].join(', ')
+    end
+
+    def describe_ends(ends)
+      shafts = ends.flat_map { |e| @draft.threading[e] }.uniq.sort
+      return "#{plural(ends.size, 'end')} on no shaft" if shafts.empty?
+
+      "#{plural(ends.size, 'end')} on #{shafts.size == 1 ? 'shaft' : 'shafts'} #{ranges(shafts)}"
+    end
+
+    def describe_picks(picks)
+      treadles = picks.map { |p| @draft.treadling[p] }.uniq if @draft.tieup
+      if treadles && treadles.all? { |t| t.size == 1 }
+        "#{plural(picks.size, 'pick')} on #{treadles.size == 1 ? 'treadle' : 'treadles'} #{ranges(treadles.flatten.sort)}"
+      else
+        "#{plural(picks.size, 'pick')} (#{ranges(picks.map { |p| p + 1 })})"
+      end
+    end
+
+    def loose_lines
+      @cloth.layers.each_with_index.reject { |layer, _| layer.woven? }.map do |layer, i|
+        above = @cloth.layers.first(i).count(&:woven?)
+        below = woven.size - above
+        place = if woven.empty? then 'lock with nothing'
+                elsif above.zero? then 'lie on top of the cloth'
+                elsif below.zero? then 'lie underneath the cloth'
+                else "lie between layers #{above} and #{above + 1}"
+                end
+        what = layer.ends.any? ? describe_ends(layer.ends) : describe_picks(layer.picks)
+        place = place.sub('lie', 'lies').sub('lock', 'locks') if (layer.ends + layer.picks).size == 1
+        "  loose: #{what} #{place}"
+      end
+    end
+
+    # The layers are separate as far as the loom is concerned, but a shuttle that goes
+    # from one to the other joins them where it turns.
+    def join_lines
+      joins = Hash.new { |h, k| h[k] = [] }
+      @cloth.shuttles.each_value { |picks| @cloth.turns(picks, 0).joins.each { |pair, edges| joins[pair] |= edges } }
+      lines = if woven.size > 2
+                joins.sort.map { |(a, b), edges| "layers #{a + 1} and #{b + 1} are joined by the weft at #{edges.size == 2 ? 'both edges' : "one edge"}" }
+              else
+                [case joins.values.flatten.uniq.size
+                 when 0 then 'no shuttle goes from one to the other: two separate cloths'
+                 when 1 then 'the weft joins them at one edge: double-width cloth, folded at ' \
+                             "#{edge_name(joins.values[0][0])} if the shuttle starts beside end 1"
+                 else 'the weft joins them at both edges: this weaves a tube'
+                 end]
+              end
+      change = @cloth.binding_change unless woven.size == @expect
+      change ? lines << "to bind them into one: #{change}" : lines
+    end
+
+    def edge_name(edge)
+      "end #{edge.zero? ? 1 : @draft.ends}"
+    end
+
+    def float_lines
+      lines = woven.each_with_index.map do |layer, i|
+        longest = %i[warp weft].map { |kind| @cloth.floats(layer).select { |f| f.kind == kind }.max_by(&:length) }
+        text = longest.all? { |f| f.length == 1 } ? 'none, it is plain weave' : "longest #{longest.map { |f| "#{f.kind} #{f.length} (#{where(f)})" }.join(', ')}"
+        woven.size == 1 ? text : "#{layer_name(i)}: #{text}"
+      end
+      return lines if too_long.empty?
+
+      listed = too_long.first(5).map do |f|
+        alike = " (and #{plural(f.alike - 1, f.kind == :warp ? 'end' : 'pick')} like it)" if f.alike > 1
+        "  #{f.kind} #{f.length}: #{where(f)}#{alike}"
+      end
+      lines + ["over the limit of #{@max_float}:"] + listed + (too_long.size > 5 ? ["  and #{too_long.size - 5} more"] : [])
+    end
+
+    def too_long
+      @too_long ||= if @max_float
+                      woven.flat_map { |layer| @cloth.floats(layer) }.select { |f| f.length > @max_float }
+                           .sort_by { |f| [-f.length, f.kind, f.thread, f.across.first] }
+                    else
+                      []
+                    end
+    end
+
+    def where(float)
+      thread, other = float.kind == :warp ? %w[end pick] : %w[pick end]
+      other += 's' if float.length > 1
+      "#{thread} #{float.thread + 1} #{float.over ? 'over' : 'under'} #{other} #{ranges(float.across.map { |i| i + 1 })}"
+    end
+
+    def heddles
+      counts = [0] * @draft.shafts
+      @draft.threading.flatten.each { |shaft| counts[shaft - 1] += 1 }
+      return "#{counts[0] || 0} on each shaft" if counts.uniq.size < 2
+
+      "#{counts.join(' ')} on shafts 1 to #{counts.size}"
+    end
+
+    def edge_lines
+      verdicts = @cloth.shuttles.map { |color, picks| [color, edge_verdict(picks)] }.select { |_, v| v }
+      return [] if verdicts.empty?
+
+      same = verdicts.map(&:last).uniq
+      if same.size == 1
+        [verdicts.size == 1 ? same[0] : same[0].sub('the shuttle', 'each shuttle')]
+      else
+        verdicts.map { |color, verdict| "#{color_name(color)}: #{verdict}" }
+      end
+    end
+
+    def edge_verdict(picks)
+      tries = [0, 1].map { |start| @cloth.turns(picks, start) }
+      total = tries[0].turned.sum
+      missed = tries.map { |t| t.missed.sum }
+      return if total.zero?
+      return 'every turn catches the edge, whichever side the shuttle starts' if missed == [0, 0]
+
+      best = missed[0] <= missed[1] ? 0 : 1
+      if missed[best].zero?
+        other = missed[1 - best] == total ? 'none do' : "#{missed[1 - best]} of #{total} miss it"
+        "start the shuttle beside #{edge_name(best)} and every turn catches the edge (from #{edge_name(1 - best)}, #{other})"
+      else
+        start = missed.uniq.size == 1 ? 'whichever side the shuttle starts' : "even if the shuttle starts beside #{edge_name(best)}"
+        "use floating selvedges: #{missed[best]} of #{total} turns miss the edge #{start}"
+      end
+    end
+
+    def color_name(color)
+      color =~ /\A\d+\z/ ? "color #{color}" : color
+    end
+
+    def note_lines
+      picks = (1...@draft.picks).select { |p| @draft.rows[p] == @draft.rows[p - 1] && @draft.weft[p] == @draft.weft[p - 1] }
+      ends = (1...@draft.ends).select { |e| @draft.cols[e] == @draft.cols[e - 1] }
+      idle = @draft.lift.flatten.uniq.sort - @draft.threading.flatten
+      [(pair(picks, 'picks', 'in the same shed') if picks.any?),
+       (pair(ends, 'ends', 'side by side and move together') if ends.any?),
+       ("nothing is threaded on #{idle.size == 1 ? 'shaft' : 'shafts'} #{ranges(idle)}, but the draft lifts #{idle.size == 1 ? 'it' : 'them'}" if idle.any?),
+       *@draft.notes].compact
+    end
+
+    def pair(seconds, what, problem)
+      more = seconds.size - 1
+      "#{what} #{seconds[0]} and #{seconds[0] + 1} are #{problem}#{" (and #{more} more #{more == 1 ? 'pair' : 'pairs'})" if more.positive?}"
+    end
+
+    def ranges(numbers)
+      runs = numbers.chunk_while { |a, b| b == a + 1 }.map { |r| r.size > 1 ? "#{r[0]}-#{r[-1]}" : r[0].to_s }
+      runs.size > 12 ? "#{runs.first(12).join(' ')} ..." : runs.join(' ')
+    end
+
+    def plural(count, word)
+      "#{count} #{word}#{'s' unless count == 1}"
+    end
+  end
+
+  # Command line. Returns the exit status.
+  class CLI
+    HELP = <<~TEXT
+      usage: loomlint [options] DRAFT
+
+      Draws a weaving draft (a .wif file or the text format below, "-" for standard
+      input), then says whether the cloth holds together, how long the floats are, how
+      many heddles each shaft needs, and which side to start the shuttle from.
+
+      options:
+        -q, --quiet          leave out the drawing
+        -b, --back           draw the cloth from the back
+        -l, --layer N        draw only layer N of a layered cloth (1 is the top)
+        -e, --expect N       fail unless the cloth has exactly N layers (default 1)
+        -m, --max-float N    fail if a thread floats over or under more than N others
+        -o, --output FILE    also write the draft as .wif, .txt or .svg
+            --color WHEN     auto (default), always or never
+        -h, --help           show this help
+        -V, --version        show the version
+
+      text drafts, one keyword per line, "# " starts a comment:
+        threading 1-4 x8          the shaft each end hangs on; also: (1-4 3-2) x4 1
+        tieup 1+2 2+3 3+4 4+1     the shafts each treadle lifts (default: treadle 1
+                                  lifts shaft 1, and so on)
+        treadling 1-4 x8          the treadle for each pick, or: as threading
+        lift 1+2 2+3 3+4 4+1      the shafts lifted for each pick, instead of the
+                                  two lines above
+        warp K4 W4                colors in order, repeated to fit; also: weft as warp
+        color S #c8553d           name another color; built in: K W N R O Y G B A P T
+        cloth 4x6                 instead of a draft, a picture of the cloth on the
+        #..#                      lines below, # for warp on top and . for weft,
+        ##..                      repeated 4 times across and 6 down
+        title, shed sinking       optional
+
+      exit status: 0 the cloth is as expected, 1 it is not, 2 bad usage or draft
+    TEXT
+
+    def self.run(argv, out: $stdout, err: $stderr, input: $stdin)
+      new(out, err, input).run(argv)
+    end
+
+    def initialize(out, err, input)
+      @out = out
+      @err = err
+      @input = input
+    end
+
+    def run(argv)
+      options = { expect: 1, color: 'auto' }
+      files = parser(options).parse(argv.map(&:b)) # a file name need not be valid UTF-8
+      return finish(HELP) if options[:help]
+      return finish("loomlint #{VERSION}\n") if options[:version]
+      return complain('expected one draft; try --help') unless files.size == 1
+
+      check(files.first, options)
+    rescue OptionParser::ParseError => e
+      complain("#{e.message}; try --help")
+    rescue Error => e
+      complain([shown(files.first), e.line].compact.join(':') + ": #{e.message}")
+    rescue Errno::EPIPE
+      raise # someone downstream has seen enough
+    rescue SystemCallError => e
+      complain(e.message.sub(/ @ \w+/, ''))
+    end
+
+    private
+
+    def parser(options)
+      count = lambda do |key|
+        ->(n) { n.positive? ? options[key] = n : raise(OptionParser::InvalidArgument, "#{n} (it has to be at least 1)") }
+      end
+      OptionParser.new do |o|
+        o.on('-q', '--quiet') { options[:quiet] = true }
+        o.on('-b', '--back') { options[:back] = true }
+        o.on('-l', '--layer N', Integer, &count.call(:layer))
+        o.on('-e', '--expect N', Integer, &count.call(:expect))
+        o.on('-m', '--max-float N', Integer, &count.call(:max_float))
+        o.on('-o', '--output FILE') { |f| options[:output] = f }
+        o.on('--color WHEN', %w[auto always never]) { |w| options[:color] = w }
+        o.on('-h', '--help') { options[:help] = true }
+        o.on('-V', '--version') { options[:version] = true }
+      end
+    end
+
+    def check(file, options)
+      draft = load_draft(file)
+      cloth = Cloth.new(draft)
+      report = Report.new(cloth, expect: options[:expect], max_float: options[:max_float])
+      view = view_of(cloth, options)
+      if options[:output]
+        raise Error, '-o would write over the draft itself and drop its comments' if File.identical?(file, options[:output])
+
+        save(options[:output], draft, view)
+      end
+      draw(view, options[:color]) unless options[:quiet]
+      @out.puts "#{draft.title || File.basename(shown(file), '.*')}: #{report.size}", report.to_s
+      report.ok? ? 0 : 1
+    end
+
+    def shown(file)
+      file == '-' ? 'stdin' : file.dup.force_encoding('UTF-8')
+    end
+
+    def load_draft(file)
+      bytes = file == '-' ? @input.read : File.binread(file)
+      text = bytes.dup.force_encoding('UTF-8')
+      text = bytes.force_encoding('Windows-1252').encode('UTF-8', undef: :replace) unless text.valid_encoding?
+      text = text.delete_prefix("\uFEFF").gsub(/\r\n?/, "\n")
+      text = text.gsub(/[[:cntrl:]&&[^\n\t]]/, '') # titles get printed; no escape codes from strangers
+      first = text.each_line.map(&:strip).find { |line| !line.empty? && !line.start_with?(';') }
+      first.to_s.start_with?('[') ? Wif.parse(text) : TextDraft.parse(text)
+    end
+
+    def view_of(cloth, options)
+      layer = if options[:layer]
+                cloth.woven.fetch(options[:layer] - 1) { raise Error, "no layer #{options[:layer]} to draw: this cloth has #{cloth.woven.size}" }
+              else
+                Layer.new((0...cloth.draft.ends).to_a, (0...cloth.draft.picks).to_a)
+              end
+      View.new(cloth.draft, options[:back] ? layer.ends.reverse : layer.ends, layer.picks, options[:back] ? true : false)
+    end
+
+    def draw(view, wanted)
+      terminal = @out.respond_to?(:tty?) && @out.tty?
+      color = wanted == 'always' || (wanted == 'auto' && terminal && ENV['NO_COLOR'].to_s.empty? && ENV['TERM'] != 'dumb')
+      depth = ENV['COLORTERM'] =~ /truecolor|24bit/i ? :full : :cube if color
+      drawing = Drawing.new(view, color: depth, width: (terminal_width if terminal))
+      @out.puts drawing.lines
+      @out.puts "(#{drawing.cropped} of #{view.ends.size} ends fit; -o cloth.svg draws them all)" if drawing.cropped
+      @out.puts
+    end
+
+    def terminal_width
+      require 'io/console'
+      @out.winsize[1].positive? ? @out.winsize[1] : 80
+    end
+
+    def save(path, draft, view)
+      text = case File.extname(path).downcase
+             when '.wif' then Wif.dump(draft)
+             when '.txt' then TextDraft.dump(draft)
+             when '.svg' then Svg.dump(view)
+             else raise OptionParser::InvalidArgument, "#{path} (expected a name ending in .wif, .txt or .svg)"
+             end
+      File.write(path, text)
+    end
+
+    def finish(text)
+      @out.print text
+      0
+    end
+
+    def complain(message)
+      @err.puts "loomlint: #{message}"
+      2
+    end
+  end
+end
+
+if $PROGRAM_NAME == __FILE__
+  begin
+    exit Loomlint::CLI.run(ARGV)
+  rescue Errno::EPIPE, Interrupt
+    $stdout.reopen(File::NULL)
+    exit 2
+  end
+end

@@ -1,0 +1,14 @@
+# Ruby
+*.gem
+.bundle/
+vendor/bundle/
+coverage/
+.byebug_history
+.irb_history
+
+# Editors and OS
+*.swp
+*~
+.DS_Store
+.idea/
+.vscode/

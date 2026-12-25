@@ -1,0 +1,7 @@
+# Two layers of plain weave, one above the other, woven with one shuttle.
+title Tube
+threading (1 3 2 4) x8
+tieup 1 1+2+3 2 1+2+4
+treadling 1-4 x8
+warp (B W) x16
+weft B

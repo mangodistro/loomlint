@@ -1,0 +1,7 @@
+# A 2/2 twill with four dark and four light threads in both directions.
+title Houndstooth
+threading 1-4 x8
+tieup 1+2 2+3 3+4 4+1
+treadling 1-4 x8
+warp K4 W4
+weft as warp

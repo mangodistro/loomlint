@@ -1,0 +1,8 @@
+# Every thread goes over some threads and under others, and no float passes
+# three. It still is not cloth.
+title Looks fine
+cloth 6x6
+#...
+.#..
+###.
+##.#
